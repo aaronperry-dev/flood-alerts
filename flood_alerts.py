@@ -9,6 +9,7 @@ import os
 import smtplib
 import sys
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -95,6 +96,11 @@ def clock(iso):
     return datetime.fromisoformat(iso).astimezone(TZ).strftime("%-I:%M %p %a")
 
 
+def label(key):
+    """'KGYX.FF.W.0011.2026' -> 'KGYX.FF.W.0011', to match the text on the NWS page."""
+    return key.rsplit(".", 1)[0] if key.count(".") == 4 else ""
+
+
 def later(a, b):
     return bool(a and b) and datetime.fromisoformat(a) > datetime.fromisoformat(b)
 
@@ -110,7 +116,14 @@ def reason(rec, old):
     return None
 
 
-def notify(title, body, priority, tags):
+def warning_page(event="Flash Flood Warning", key=""):
+    """NWS page with the full text of every active alert of this type, newest first."""
+    office = key.split(".")[0][1:] if key.count(".") == 4 else "GYX"
+    return ("https://forecast.weather.gov/wwamap/wwatxtget.php?"
+            f"cwa={office}&wwa={urllib.parse.quote(event.lower())}")
+
+
+def notify(title, body, priority, tags, click):
     """Send on every configured channel. True if at least one worked."""
     ok = False
     topic = os.getenv("NTFY_TOPIC")
@@ -119,7 +132,7 @@ def notify(title, body, priority, tags):
             http("https://ntfy.sh/", {
                 "topic": topic, "title": title, "message": body[:3500],
                 "priority": priority, "tags": tags,
-                "click": f"https://forecast.weather.gov/MapClick.php?lat={LAT}&lon={LON}",
+                "click": click,
             })
             ok = True
         except Exception as e:
@@ -129,7 +142,7 @@ def notify(title, body, priority, tags):
         try:
             m = EmailMessage()
             m["Subject"], m["From"], m["To"] = title, user, os.getenv("EMAIL_TO") or user
-            m.set_content(body)
+            m.set_content(f"{body}\n\n{click}")
             with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as s:
                 s.login(user, pw)
                 s.send_message(m)
@@ -148,9 +161,10 @@ def check(state, now, features):
         if why:
             tag = f" ({NAMES[rec['threat']]})" if rec["threat"] else ""
             title = f"{why}: {rec['event']}{tag} - {PLACE} until {clock(rec['end'])}"
-            body = "\n\n".join(x for x in (rec["headline"], rec["text"], rec["instruction"]) if x)
+            body = "\n\n".join(x for x in (label(key), rec["headline"], rec["text"], rec["instruction"]) if x)
             print(title)
-            if not notify(title, body or title, EVENTS[rec["event"]], ["rotating_light"]):
+            if not notify(title, body or title, EVENTS[rec["event"]],
+                          ["rotating_light"], warning_page(rec["event"], key)):
                 good = False
                 continue            # not recorded, so the next pass tries again
         known[key] = {"event": rec["event"], "end": rec["end"], "threat": rec["threat"], "missing": 0}
@@ -164,7 +178,8 @@ def check(state, now, features):
             title = f"ENDED EARLY: {old['event']} no longer active for {PLACE}"
             print(title)
             if notify(title, "It was cancelled, replaced, or no longer covers this point. "
-                      "Check weather.gov/gyx before travelling.", 3, ["information_source"]):
+                      "Check weather.gov/gyx before travelling.", 3, ["information_source"],
+                      warning_page(old["event"], key)):
                 del known[key]
             else:
                 good = False
@@ -178,7 +193,8 @@ def main():
     if "--test" in sys.argv:
         n = len(fetch())
         ok = notify(f"TEST: flood alerts for {PLACE}",
-                    f"Delivery works. NWS API reached; {n} alert(s) of any type active now.", 5, ["test_tube"])
+                    f"Delivery works. NWS API reached; {n} alert(s) of any type active now.", 5, ["test_tube"],
+                    warning_page())
         sys.exit(0 if ok else 1)
     before = STATE.read_text() if STATE.exists() else ""
     state = json.loads(before) if before else {"events": {}, "heartbeat": ""}
@@ -193,7 +209,7 @@ def main():
         hb = state["heartbeat"]
         if good and (not hb or now - datetime.fromisoformat(hb) >= timedelta(days=7)):
             if notify("Flood alert scanner is running", "Weekly check-in. If these stop, the scanner has stopped.",
-                      2, ["white_check_mark"]):
+                      2, ["white_check_mark"], warning_page()):
                 state["heartbeat"] = now.isoformat()
         after = json.dumps(state, indent=1)
         STATE.parent.mkdir(parents=True, exist_ok=True)
