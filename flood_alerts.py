@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Push NWS warnings for one point to a phone (ntfy) and, optionally, Gmail.
+"""Push NWS alerts for the Mount Washington Valley to a phone (ntfy) and, optionally, Gmail.
 
 Standard library only. Quiet weather: one check, then exit. While any FAST
-event is active for the point: keep checking every POLL_SECONDS.
+event is active in the valley: keep checking every POLL_SECONDS.
 """
 import json
 import os
@@ -16,9 +16,34 @@ from email.message import EmailMessage
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-LAT = os.getenv("LAT") or "44.0165"      # Fryeburg, ME
-LON = os.getenv("LON") or "-70.9806"
-PLACE = os.getenv("PLACE") or "Fryeburg"
+HOME = "Fryeburg"
+VALLEY = "Mt Washington Valley"
+# town: (lat, lon, NWS forecast zone, county, fire weather zone)
+TOWNS = {
+    "Fryeburg": (44.0165, -70.9806, "MEZ012", "MEC017", "MEZ109"),
+    "North Fryeburg": (44.110, -70.980, "MEZ012", "MEC017", "MEZ109"),
+    "Conway": (43.979, -71.120, "NHZ004", "NHC003", "NHZ022"),
+    "North Conway": (44.054, -71.128, "NHZ004", "NHC003", "NHZ022"),
+    "Glen": (44.108, -71.183, "NHZ004", "NHC003", "NHZ022"),
+    "Jackson": (44.145, -71.182, "NHZ004", "NHC003", "NHZ022"),
+    "Bartlett": (44.079, -71.283, "NHZ004", "NHC003", "NHZ022"),
+    # No zones: its zone is Southern Coos, which would bring in Berlin and Gorham.
+    # Only warnings drawn as a polygon over the notch itself count.
+    "Pinkham Notch": (44.257, -71.253),
+    "Hart's Location": (44.100, -71.360, "NHZ004", "NHC003", "NHZ022"),
+    "Chatham": (44.150, -71.010, "NHZ004", "NHC003", "NHZ022"),
+    "Albany": (43.960, -71.170, "NHZ004", "NHC003", "NHZ022"),
+    "Madison": (43.899, -71.148, "NHZ006", "NHC003", "NHZ022"),
+    "Eaton": (43.909, -71.081, "NHZ006", "NHC003", "NHZ022"),
+    "Tamworth": (43.860, -71.263, "NHZ006", "NHC003", "NHZ022"),
+    "Freedom": (43.812, -71.036, "NHZ006", "NHC003", "NHZ023"),
+    "Effingham": (43.761, -70.997, "NHZ006", "NHC003", "NHZ023"),
+    "Ossipee": (43.685, -71.117, "NHZ006", "NHC003", "NHZ023"),
+}
+# Outline of the whole area (lon, lat), so a small polygon between towns still counts.
+AREA = [(-71.32, 44.30), (-71.18, 44.30), (-70.93, 44.20), (-70.88, 44.00),
+        (-70.93, 43.74), (-71.05, 43.64), (-71.18, 43.64), (-71.33, 43.82),
+        (-71.43, 44.05), (-71.42, 44.16)]
 STATE = Path(os.getenv("STATE_FILE") or "state/state.json")
 POLL_SECONDS = int(os.getenv("POLL_SECONDS") or 30)
 LOOP_MINUTES = float(os.getenv("LOOP_MINUTES") or 55)
@@ -78,8 +103,50 @@ def http(url, data=None, tries=3):
 
 
 def fetch():
-    url = f"https://api.weather.gov/alerts/active?point={LAT},{LON}"
+    url = "https://api.weather.gov/alerts/active?area=ME,NH"
     return http(url)["features"]
+
+
+def inside(pt, ring):
+    x, y, hit = pt[0], pt[1], False
+    for (x1, y1), (x2, y2) in zip(ring, ring[1:] + ring[:1]):
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+            hit = not hit
+    return hit
+
+
+def crosses(a, b, c, d):
+    def side(p, q, t):
+        return (q[0] - p[0]) * (t[1] - p[1]) - (q[1] - p[1]) * (t[0] - p[0])
+    return side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0
+
+
+def overlaps(r1, r2):
+    if inside(r1[0], r2) or inside(r2[0], r1):
+        return True
+    return any(crosses(a, b, c, d) for a, b in zip(r1, r1[1:] + r1[:1])
+               for c, d in zip(r2, r2[1:] + r2[:1]))
+
+
+def coverage(feature):
+    """Towns an alert covers. [] = in the valley but between towns; None = not in the valley."""
+    geo = feature.get("geometry")
+    if geo:
+        polys = geo["coordinates"] if geo["type"] == "MultiPolygon" else [geo["coordinates"]]
+        rings = [[tuple(c[:2]) for c in poly[0]] for poly in polys]
+        towns = [t for t, v in TOWNS.items() if any(inside((v[1], v[0]), ring) for ring in rings)]
+        return towns if towns or any(overlaps(ring, AREA) for ring in rings) else None
+    codes = set((feature["properties"].get("geocode") or {}).get("UGC") or [])
+    return [t for t, v in TOWNS.items() if codes & set(v[2:])] or None
+
+
+def where(towns):
+    if all(t in towns for t, v in TOWNS.items() if len(v) > 2):
+        return f"{HOME} + all of {VALLEY}"
+    if not towns:
+        return f"part of {VALLEY}"
+    more = f" +{len(towns) - 3} more" if len(towns) > 3 else ""
+    return ", ".join(towns[:3]) + more
 
 
 def first(params, key):
@@ -112,6 +179,9 @@ def parse(features, now):
         end = p.get("ends") or p.get("expires")
         if end and datetime.fromisoformat(end) <= now:
             continue
+        towns = coverage(f)
+        if towns is None:
+            continue
         # Year keeps next season's event 0001 distinct from this season's.
         year = (p.get("sent") or now.isoformat())[:4]
         if v:
@@ -122,14 +192,20 @@ def parse(features, now):
             key = f"{event}|{end}"  # no event number, so reissues match on end time
         tag = max((first(params, k).upper() for k in THREAT_KEYS), key=lambda t: THREAT.get(t, 0))
         rec = {
-            "event": event, "end": end, "sent": p.get("sent") or "",
+            "event": event, "towns": towns, "end": end, "sent": p.get("sent") or "",
             "threat": THREAT.get(tag, 0), "tag": tag if THREAT.get(tag) else "",
             "headline": first(params, "NWSheadline") or p.get("headline") or "",
             "text": (p.get("description") or "").strip(),
             "instruction": (p.get("instruction") or "").strip(),
         }
-        if key not in out or rec["sent"] > out[key]["sent"]:
-            out[key] = rec
+        if key in out:              # one event split into parts, such as one per zone
+            old = out[key]
+            best = max(old, rec, key=lambda x: (HOME in x["towns"], x["sent"]))
+            worst = max(old, rec, key=lambda x: x["threat"])
+            rec = {**best, "threat": worst["threat"], "tag": worst["tag"],
+                   "end": old["end"] if later(old["end"], rec["end"]) else rec["end"],
+                   "towns": [t for t in TOWNS if t in old["towns"] or t in rec["towns"]]}
+        out[key] = rec
     return out
 
 
@@ -154,6 +230,8 @@ def reason(rec, old):
         return "NEW"
     if rec["threat"] > old["threat"]:
         return "UPGRADED"
+    if HOME in rec["towns"] and HOME not in old.get("towns", [HOME]):
+        return f"NOW IN {HOME.upper()}"
     if later(rec["end"], old["end"]):
         return "EXTENDED"
     return None
@@ -205,14 +283,16 @@ def check(state, now, features):
         why = reason(rec, old)
         if why:
             tag = f" ({rec['tag']})" if rec["tag"] else ""
-            title = f"{why}: {rec['event']}{tag} - {PLACE} until {clock(rec['end'])}"
-            body = "\n\n".join(x for x in (label(key), rec["headline"], rec["text"], rec["instruction"]) if x)
+            title = f"{why}: {rec['event']}{tag} - {where(rec['towns'])} until {clock(rec['end'])}"
+            covers = "Covers: " + (", ".join(rec["towns"]) or where([]))
+            body = "\n\n".join(x for x in (label(key), covers, rec["headline"], rec["text"], rec["instruction"]) if x)
             print(title)
             if not notify(title, body or title, EVENTS[rec["event"]],
                           ["rotating_light"], warning_page(rec["event"], key)):
                 good = False
                 continue            # not recorded, so the next pass tries again
-        known[key] = {"event": rec["event"], "end": rec["end"], "threat": rec["threat"], "missing": 0}
+        known[key] = {"event": rec["event"], "end": rec["end"], "threat": rec["threat"],
+                      "towns": rec["towns"], "missing": 0}
     for key in [k for k in known if k not in current]:
         old = known[key]
         if old["end"] and datetime.fromisoformat(old["end"]) <= now:
@@ -223,9 +303,9 @@ def check(state, now, features):
             del known[key]          # watches and advisories end quietly
             continue
         if old["missing"] >= 2:     # two passes, so one API hiccup isn't a cancellation
-            title = f"ENDED EARLY: {old['event']} no longer active for {PLACE}"
+            title = f"ENDED EARLY: {old['event']} no longer active for {where(old.get('towns', [HOME]))}"
             print(title)
-            if notify(title, "It was cancelled, replaced, or no longer covers this point. "
+            if notify(title, "It was cancelled, replaced, or no longer covers the valley. "
                       "Check weather.gov/gyx before travelling.", 3, ["information_source"],
                       warning_page(old["event"], key)):
                 del known[key]
@@ -240,8 +320,8 @@ def main():
         sys.exit("No delivery channel: add the NTFY_TOPIC secret.")
     if "--test" in sys.argv:
         n = len(fetch())
-        ok = notify(f"TEST: weather alerts for {PLACE}",
-                    f"Delivery works. NWS API reached; {n} alert(s) of any type active now.", 5, ["test_tube"],
+        ok = notify(f"TEST: weather alerts for {VALLEY}",
+                    f"Delivery works. NWS API reached; {n} alert(s) of any type active in ME and NH now.", 5, ["test_tube"],
                     warning_page())
         sys.exit(0 if ok else 1)
     before = STATE.read_text() if STATE.exists() else ""
