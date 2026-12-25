@@ -25,23 +25,38 @@ LOOP_MINUTES = float(os.getenv("LOOP_MINUTES") or 55)
 TZ = ZoneInfo("America/New_York")
 UA = "fryeburg-flood-alerts (aaronperry-dev.github.io)"
 
-# event -> ntfy priority (5 = max, 3 = normal). Delete a line to stop that alert.
-EVENTS = {
-    "Tornado Warning": 5,
-    "Severe Thunderstorm Warning": 5,
-    "Tornado Watch": 4,
-    "Severe Thunderstorm Watch": 3,
-    "Blizzard Warning": 5,
-    "Winter Storm Warning": 4,
-    "Flash Flood Warning": 5,
-    "Flood Warning": 4,
-    "Flash Flood Watch": 4,
-    "Flood Watch": 3,
-    "Flood Advisory": 3,
+# ntfy priority: 5 = max, 4 = high, 3 = normal, 2 = silent.
+# Delete a name to stop that alert, or move it to change how loud it is.
+LEVELS = {
+    5: ["Tornado Warning", "Extreme Wind Warning", "Severe Thunderstorm Warning",
+        "Flash Flood Warning", "Snow Squall Warning", "Blizzard Warning",
+        "Ice Storm Warning", "Hurricane Warning"],
+    4: ["Tornado Watch", "Flash Flood Watch", "Flood Warning", "Winter Storm Warning",
+        "Lake Effect Snow Warning", "High Wind Warning", "Tropical Storm Warning",
+        "Hurricane Watch", "Extreme Cold Warning", "Extreme Heat Warning"],
+    3: ["Severe Thunderstorm Watch", "Flood Watch", "Flood Advisory",
+        "Winter Storm Watch", "Winter Weather Advisory", "High Wind Watch",
+        "Wind Advisory", "Tropical Storm Watch", "Tropical Cyclone Local Statement",
+        "Extreme Cold Watch", "Cold Weather Advisory", "Extreme Heat Watch",
+        "Heat Advisory", "Red Flag Warning", "Special Weather Statement",
+        "Air Quality Alert"],
+    2: ["Fire Weather Watch", "Extreme Fire Danger", "Dense Fog Advisory",
+        "Freezing Fog Advisory", "Dense Smoke Advisory", "Air Stagnation Advisory",
+        "Freeze Warning", "Freeze Watch", "Frost Advisory", "Lake Wind Advisory"],
 }
-# While one of these is active, check every POLL_SECONDS. Winter warnings are left
-# out: they are issued hours ahead and can last for days.
-FAST = set(EVENTS) - {"Blizzard Warning", "Winter Storm Warning"}
+EVENTS = {name: level for level, names in LEVELS.items() for name in names}
+# While one of these is active, check every POLL_SECONDS. Only fast-changing hazards:
+# winter, wind, heat and cold products come hours ahead and can last for days.
+FAST = {"Tornado Warning", "Tornado Watch", "Severe Thunderstorm Warning",
+        "Severe Thunderstorm Watch", "Extreme Wind Warning", "Snow Squall Warning",
+        "Flash Flood Warning", "Flash Flood Watch", "Flood Warning", "Flood Watch",
+        "Flood Advisory"}
+# Follow-ups can arrive as statements; the VTEC code says which alert they continue.
+STATEMENTS = {"Severe Weather Statement", "Flash Flood Statement", "Flood Statement"}
+VTEC_EVENT = {"TO.W": "Tornado Warning", "SV.W": "Severe Thunderstorm Warning",
+              "EW.W": "Extreme Wind Warning", "FF.W": "Flash Flood Warning",
+              "FA.W": "Flood Warning", "FL.W": "Flood Warning",
+              "FA.Y": "Flood Advisory", "FL.Y": "Flood Advisory"}
 THREAT = {"": 0, "CONSIDERABLE": 1, "DESTRUCTIVE": 2, "CATASTROPHIC": 2}
 THREAT_KEYS = ("tornadoDamageThreat", "thunderstormDamageThreat", "flashFloodDamageThreat")
 
@@ -71,25 +86,43 @@ def first(params, key):
     return (params.get(key) or [""])[0] or ""
 
 
+def vtec(params):
+    """Fields of the first VTEC line that is still in force, or []."""
+    for line in params.get("VTEC") or []:
+        v = line.strip("/").split(".")
+        if len(v) >= 7 and v[1] not in ("UPG", "CAN", "EXP"):
+            return v
+    return []
+
+
 def parse(features, now):
     """Collapse API features to one record per NWS event (VTEC office/type/number)."""
     out = {}
     for f in features:
         p = f["properties"]
-        if (p.get("event") not in EVENTS or p.get("status", "Actual") != "Actual"
+        params = p.get("parameters") or {}
+        v, event = vtec(params), p.get("event")
+        if event in STATEMENTS:
+            event = VTEC_EVENT.get(".".join(v[3:5]))
+        if (event not in EVENTS or p.get("status", "Actual") != "Actual"
                 or p.get("messageType") == "Cancel"):
             continue
-        params = p.get("parameters") or {}
+        if params.get("VTEC") and not v:    # only cancels or expires something
+            continue
         end = p.get("ends") or p.get("expires")
         if end and datetime.fromisoformat(end) <= now:
             continue
-        v = first(params, "VTEC").strip("/").split(".")
         # Year keeps next season's event 0001 distinct from this season's.
         year = (p.get("sent") or now.isoformat())[:4]
-        key = ".".join(v[2:6] + [year]) if len(v) >= 7 else p["id"]
+        if v:
+            key = ".".join(v[2:6] + [year])
+        elif event == "Special Weather Statement":
+            key = p["id"]           # several different ones can be out at once
+        else:
+            key = f"{event}|{end}"  # no event number, so reissues match on end time
         tag = max((first(params, k).upper() for k in THREAT_KEYS), key=lambda t: THREAT.get(t, 0))
         rec = {
-            "event": p["event"], "end": end, "sent": p.get("sent") or "",
+            "event": event, "end": end, "sent": p.get("sent") or "",
             "threat": THREAT.get(tag, 0), "tag": tag if THREAT.get(tag) else "",
             "headline": first(params, "NWSheadline") or p.get("headline") or "",
             "text": (p.get("description") or "").strip(),
@@ -186,6 +219,9 @@ def check(state, now, features):
             del known[key]          # ran its course
             continue
         old["missing"] += 1
+        if old["missing"] >= 2 and not old["event"].endswith("Warning"):
+            del known[key]          # watches and advisories end quietly
+            continue
         if old["missing"] >= 2:     # two passes, so one API hiccup isn't a cancellation
             title = f"ENDED EARLY: {old['event']} no longer active for {PLACE}"
             print(title)
