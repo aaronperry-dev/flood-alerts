@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Push NWS flood alerts for one point to a phone (ntfy) and, optionally, Gmail.
+"""Push NWS warnings for one point to a phone (ntfy) and, optionally, Gmail.
 
-Standard library only. Quiet weather: one check, then exit. While any flood
-product is active for the point: keep checking every POLL_SECONDS.
+Standard library only. Quiet weather: one check, then exit. While any FAST
+event is active for the point: keep checking every POLL_SECONDS.
 """
 import json
 import os
@@ -27,14 +27,23 @@ UA = "fryeburg-flood-alerts (aaronperry-dev.github.io)"
 
 # event -> ntfy priority (5 = max, 3 = normal). Delete a line to stop that alert.
 EVENTS = {
+    "Tornado Warning": 5,
+    "Severe Thunderstorm Warning": 5,
+    "Tornado Watch": 4,
+    "Severe Thunderstorm Watch": 3,
+    "Blizzard Warning": 5,
+    "Winter Storm Warning": 4,
     "Flash Flood Warning": 5,
     "Flood Warning": 4,
     "Flash Flood Watch": 4,
     "Flood Watch": 3,
     "Flood Advisory": 3,
 }
-THREAT = {"": 0, "CONSIDERABLE": 1, "CATASTROPHIC": 2}
-NAMES = {v: k for k, v in THREAT.items()}
+# While one of these is active, check every POLL_SECONDS. Winter warnings are left
+# out: they are issued hours ahead and can last for days.
+FAST = set(EVENTS) - {"Blizzard Warning", "Winter Storm Warning"}
+THREAT = {"": 0, "CONSIDERABLE": 1, "DESTRUCTIVE": 2, "CATASTROPHIC": 2}
+THREAT_KEYS = ("tornadoDamageThreat", "thunderstormDamageThreat", "flashFloodDamageThreat")
 
 
 def http(url, data=None, tries=3):
@@ -78,9 +87,10 @@ def parse(features, now):
         # Year keeps next season's event 0001 distinct from this season's.
         year = (p.get("sent") or now.isoformat())[:4]
         key = ".".join(v[2:6] + [year]) if len(v) >= 7 else p["id"]
+        tag = max((first(params, k).upper() for k in THREAT_KEYS), key=lambda t: THREAT.get(t, 0))
         rec = {
             "event": p["event"], "end": end, "sent": p.get("sent") or "",
-            "threat": THREAT.get(first(params, "flashFloodDamageThreat").upper(), 0),
+            "threat": THREAT.get(tag, 0), "tag": tag if THREAT.get(tag) else "",
             "headline": first(params, "NWSheadline") or p.get("headline") or "",
             "text": (p.get("description") or "").strip(),
             "instruction": (p.get("instruction") or "").strip(),
@@ -119,6 +129,8 @@ def reason(rec, old):
 def warning_page(event="Flash Flood Warning", key=""):
     """NWS page with the full text of every active alert of this type, newest first."""
     office = key.split(".")[0][1:] if key.count(".") == 4 else "GYX"
+    if office == "WNS":         # tornado/severe watches carry the Storm Prediction Center's ID
+        office = "GYX"
     return ("https://forecast.weather.gov/wwamap/wwatxtget.php?"
             f"cwa={office}&wwa={urllib.parse.quote(event.lower())}")
 
@@ -153,13 +165,13 @@ def notify(title, body, priority, tags, click):
 
 
 def check(state, now, features):
-    """One pass. Returns (flood product active?, every push delivered?)."""
+    """One pass. Returns (FAST event active?, every push delivered?)."""
     current, known, good = parse(features, now), state["events"], True
     for key, rec in current.items():
         old = known.get(key)
         why = reason(rec, old)
         if why:
-            tag = f" ({NAMES[rec['threat']]})" if rec["threat"] else ""
+            tag = f" ({rec['tag']})" if rec["tag"] else ""
             title = f"{why}: {rec['event']}{tag} - {PLACE} until {clock(rec['end'])}"
             body = "\n\n".join(x for x in (label(key), rec["headline"], rec["text"], rec["instruction"]) if x)
             print(title)
@@ -183,7 +195,7 @@ def check(state, now, features):
                 del known[key]
             else:
                 good = False
-    return bool(current), good
+    return any(x["event"] in FAST for x in current.values()), good
 
 
 def main():
@@ -192,7 +204,7 @@ def main():
         sys.exit("No delivery channel: add the NTFY_TOPIC secret.")
     if "--test" in sys.argv:
         n = len(fetch())
-        ok = notify(f"TEST: flood alerts for {PLACE}",
+        ok = notify(f"TEST: weather alerts for {PLACE}",
                     f"Delivery works. NWS API reached; {n} alert(s) of any type active now.", 5, ["test_tube"],
                     warning_page())
         sys.exit(0 if ok else 1)
@@ -205,16 +217,17 @@ def main():
             active, good = check(state, now, fetch())
         except Exception as e:
             print(f"check failed: {type(e).__name__}: {e}", file=sys.stderr)
-            active, good = bool(state["events"]), False
+            active, good = any(x["event"] in FAST for x in state["events"].values()), False
         hb = state["heartbeat"]
         if good and (not hb or now - datetime.fromisoformat(hb) >= timedelta(days=7)):
-            if notify("Flood alert scanner is running", "Weekly check-in. If these stop, the scanner has stopped.",
+            if notify("Weather alert scanner is running", "Weekly check-in. If these stop, the scanner has stopped.",
                       2, ["white_check_mark"], warning_page()):
                 state["heartbeat"] = now.isoformat()
         after = json.dumps(state, indent=1)
         STATE.parent.mkdir(parents=True, exist_ok=True)
         STATE.write_text(after)
-        if not (active or state["events"]) or time.monotonic() + POLL_SECONDS > stop:
+        recheck = any(x["missing"] for x in state["events"].values())
+        if not (active or recheck) or time.monotonic() + POLL_SECONDS > stop:
             break
         time.sleep(POLL_SECONDS)
     if os.getenv("GITHUB_OUTPUT"):
